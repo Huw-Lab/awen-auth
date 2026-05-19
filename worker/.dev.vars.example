@@ -1,0 +1,19 @@
+# Copy to .dev.vars for local development with `wrangler dev`.
+# .dev.vars is gitignored. Never commit real secrets.
+#
+# AUTH_SECRET: any string for local dev (use a real 32-byte hex for production).
+AUTH_SECRET="local-dev-secret-not-for-production-use-only-32+chars"
+
+# RESEND_API_KEY: starting with "dev:" enables dev-mode (no email send;
+# magic link returned in JSON response). Real production key starts with "re_".
+RESEND_API_KEY="dev:console-only"
+
+# RESEND_FROM, SESSION_TTL_SECONDS, MAGIC_TTL_SECONDS come from wrangler.toml [vars]
+# and don't need to be set here.
+
+# ALLOWLIST_JSON: paste the JSON-converted allowlist.yaml.
+# For dev, you can include any email you want to test with.
+ALLOWLIST_JSON='{"users":[{"email":"[email protected]","name":"Dev User","role":"lead","tools":["cards"]},{"email":"[email protected]","name":"Welsh tutor","role":"tutor","tools":["cards"]}]}'
+
+# APP_BASE_URLS_JSON: where each tool lives. For local dev, file:// or http://localhost path.
+APP_BASE_URLS_JSON='{"cards":"http://localhost:8000/welsh-tutor-cards.html"}'

@@ -1,0 +1,17 @@
+{
+  "name": "awen-auth",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared magic-link email auth substrate for Awen tools",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20240909.0",
+    "typescript": "^5.3.0",
+    "wrangler": "^3.80.0"
+  }
+}

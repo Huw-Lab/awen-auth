@@ -1,0 +1,39 @@
+# Awen auth allowlist
+#
+# Source-of-truth for who can sign in, with what role, to which tools.
+# This file is human-edited; deployment converts it to JSON and uploads via:
+#   wrangler secret put ALLOWLIST_JSON < <(yq -o=json allowlist.yaml)
+#
+# Schema per user:
+#   email   case-insensitive lookup; must match exactly the address used at sign-in
+#   name    display name shown in the welcome / on attestations
+#   role    free-form short string (lead / curator / tutor / partner / admin / observer)
+#   tools   list of tool slugs this user may sign into
+#
+# Tool slugs in use:
+#   - cards            Welsh tutor card deck
+#   - lleolydd         Lleolydd PWA (UPRN / TOID curator workflow)
+#   - town-dataset     Town Dataset curator workflow (broader than Lleolydd)
+#   - community-mapping   Gwynedd Community Mapping (if/when Path B activates)
+#   - translation-tool    Future Awen translation-provenance tool
+
+users:
+  - email: huw@awenweave.com
+    name: Huw Thomas
+    role: lead
+    tools: [cards, lleolydd, town-dataset, community-mapping, translation-tool]
+
+  - email: catrin.stephens@googlemail.com
+    name: Catrin Stephens
+    role: tutor
+    tools: [cards, translation-tool, community-mapping]
+
+  # --- Richard Scott (co-founder, when ready) ---
+  # - email: richard@evolvity.example
+  #   name: Richard Scott
+  #   role: founder
+  #   tools: [cards, town-dataset, community-mapping]
+
+# Add additional users above this line. Then run:
+#   node scripts/sync-allowlist.js
+# (or follow the instructions in scripts/add-user.md to push manually).
