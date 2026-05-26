@@ -5,18 +5,23 @@
 //   POST /auth/request   {email, tool}       → emails magic link (15-min token)
 //   GET  /auth/verify?token=...              → validates, mints session JWT (24h), redirects to app
 //   GET  /auth/me                            → validates session JWT from Authorization header
+//   GET  /.well-known/jwks.json              → public signing keys (EdDSA)
 //   GET  /health                             → liveness check
 //
-// Stateless: no DB or KV. Tokens are signed HS256 JWTs. Allowlist lives in env.
+// Stateless: no DB or KV. Tokens are EdDSA JWTs (kid in header). Allowlist lives in env.
+
+import { getJwks, signToken, verifyToken } from "./jwt";
 
 export interface Env {
-  AUTH_SECRET: string;          // HMAC secret, 32+ chars random
-  RESEND_API_KEY: string;       // Resend API key
-  RESEND_FROM: string;          // verified from-address, e.g. "Awen <[email protected]>"
-  ALLOWLIST_JSON: string;       // JSON string of the allowlist (see allowlist.yaml structure)
-  APP_BASE_URLS_JSON: string;   // JSON map of tool → app base URL, e.g. {"cards": "https://.../cards.html"}
-  SESSION_TTL_SECONDS?: string; // default 86400
-  MAGIC_TTL_SECONDS?: string;   // default 900
+  SIGNING_PRIVATE_JWK: string;  // Ed25519 private JWK JSON (only on issuer)
+  SIGNING_KID?: string;         // optional override; default kid in JWK
+  JWKS_JSON?: string;           // optional published JWKS (rotation: multiple keys)
+  RESEND_API_KEY: string;
+  RESEND_FROM: string;
+  ALLOWLIST_JSON: string;
+  APP_BASE_URLS_JSON: string;
+  SESSION_TTL_SECONDS?: string;
+  MAGIC_TTL_SECONDS?: string;
 }
 
 type AllowlistUser = {
@@ -27,20 +32,23 @@ type AllowlistUser = {
 };
 type Allowlist = { users: AllowlistUser[] };
 
-// -------------------- main entry --------------------
-
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
 
-    // CORS preflight
     if (req.method === "OPTIONS") {
       return cors(req, new Response(null, { status: 204 }));
     }
 
     try {
+      if (
+        url.pathname === "/.well-known/jwks.json" &&
+        (req.method === "GET" || req.method === "HEAD")
+      ) {
+        return jwksResponse(req, env);
+      }
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
-        return cors(req, json({ ok: true, service: "awen-auth", version: "v1" }));
+        return cors(req, json({ ok: true, service: "awen-auth", version: "v2-eddsa" }));
       }
       if (req.method === "POST" && url.pathname === "/auth/request") {
         return cors(req, await handleAuthRequest(req, env));
@@ -58,7 +66,18 @@ export default {
   },
 };
 
-// -------------------- endpoints --------------------
+async function jwksResponse(req: Request, env: Env): Promise<Response> {
+  const jwks = await getJwks(env);
+  if (req.method === "HEAD") {
+    const res = new Response(null, { status: 200 });
+    res.headers.set("Content-Type", "application/json; charset=utf-8");
+    res.headers.set("Cache-Control", "public, max-age=300");
+    return cors(req, res);
+  }
+  const res = json(jwks);
+  res.headers.set("Cache-Control", "public, max-age=300");
+  return cors(req, res);
+}
 
 async function handleAuthRequest(req: Request, env: Env): Promise<Response> {
   let body: any;
@@ -81,7 +100,7 @@ async function handleAuthRequest(req: Request, env: Env): Promise<Response> {
 
   const now = nowSec();
   const magicTtl = parseInt(env.MAGIC_TTL_SECONDS || "900", 10);
-  const linkToken = await signJWT({
+  const linkToken = await signToken({
     email,
     name: user.name || email.split("@")[0],
     role: user.role,
@@ -90,12 +109,10 @@ async function handleAuthRequest(req: Request, env: Env): Promise<Response> {
     iat: now,
     exp: now + magicTtl,
     typ: "magic_link",
-  }, env.AUTH_SECRET);
+  }, env);
 
   const verifyUrl = `${new URL(req.url).origin}/auth/verify?token=${encodeURIComponent(linkToken)}`;
 
-  // Dev mode: if RESEND_API_KEY is missing or starts with "dev:", skip the email send
-  // and return the magic link directly. Useful for local `wrangler dev` runs.
   const isDevMode = !env.RESEND_API_KEY || env.RESEND_API_KEY.startsWith("dev:");
   if (isDevMode) {
     console.log(`[awen-auth dev-mode] magic link for ${email} (tool=${tool}): ${verifyUrl}`);
@@ -133,18 +150,18 @@ async function handleAuthVerify(req: Request, env: Env, url: URL): Promise<Respo
   const token = url.searchParams.get("token");
   if (!token) return htmlError("Missing token in sign-in link.");
 
-  const payload = await verifyJWT(token, env.AUTH_SECRET);
+  const payload = await verifyToken(token, env);
   if (!payload || payload.typ !== "magic_link") {
     return htmlError("Sign-in link invalid or expired. Please request a new one from the app.");
   }
 
   const appBaseUrls = JSON.parse(env.APP_BASE_URLS_JSON);
-  const appBaseUrl = appBaseUrls[payload.tool];
+  const appBaseUrl = appBaseUrls[String(payload.tool)];
   if (!appBaseUrl) return htmlError("App misconfigured. Contact the operator.");
 
   const now = nowSec();
   const sessionTtl = parseInt(env.SESSION_TTL_SECONDS || "86400", 10);
-  const sessionToken = await signJWT({
+  const sessionToken = await signToken({
     email: payload.email,
     name: payload.name,
     role: payload.role,
@@ -153,7 +170,7 @@ async function handleAuthVerify(req: Request, env: Env, url: URL): Promise<Respo
     iat: now,
     exp: now + sessionTtl,
     typ: "session",
-  }, env.AUTH_SECRET);
+  }, env);
 
   const target = `${appBaseUrl}#session=${encodeURIComponent(sessionToken)}`;
   return new Response(null, { status: 302, headers: { Location: target } });
@@ -163,7 +180,7 @@ async function handleAuthMe(req: Request, env: Env): Promise<Response> {
   const auth = req.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return json({ ok: false, error: "no_token" }, 401);
 
-  const payload = await verifyJWT(auth.substring(7), env.AUTH_SECRET);
+  const payload = await verifyToken(auth.substring(7), env);
   if (!payload || payload.typ !== "session") return json({ ok: false, error: "invalid_or_expired" }, 401);
 
   return json({
@@ -179,72 +196,6 @@ async function handleAuthMe(req: Request, env: Env): Promise<Response> {
     },
   });
 }
-
-// -------------------- JWT (HS256) --------------------
-
-async function signJWT(payload: Record<string, any>, secret: string): Promise<string> {
-  const header = { alg: "HS256", typ: "JWT" };
-  const headerEnc = b64uEncode(JSON.stringify(header));
-  const payloadEnc = b64uEncode(JSON.stringify(payload));
-  const data = `${headerEnc}.${payloadEnc}`;
-  const sigBuf = await hmacSign(secret, data);
-  return `${data}.${b64uEncodeBytes(new Uint8Array(sigBuf))}`;
-}
-
-async function verifyJWT(token: string, secret: string): Promise<any | null> {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  const [headerEnc, payloadEnc, sigEnc] = parts;
-  const data = `${headerEnc}.${payloadEnc}`;
-  const expected = await hmacSign(secret, data);
-  const provided = b64uDecodeBytes(sigEnc);
-  if (!constantTimeEqual(new Uint8Array(expected), provided)) return null;
-  let payload: any;
-  try { payload = JSON.parse(b64uDecode(payloadEnc)); } catch { return null; }
-  if (payload.exp && nowSec() >= payload.exp) return null;
-  return payload;
-}
-
-async function hmacSign(secret: string, data: string): Promise<ArrayBuffer> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  return crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data));
-}
-
-function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let result = 0;
-  for (let i = 0; i < a.length; i++) result |= a[i] ^ b[i];
-  return result === 0;
-}
-
-// -------------------- base64url --------------------
-
-function b64uEncode(str: string): string {
-  return b64uEncodeBytes(new TextEncoder().encode(str));
-}
-function b64uEncodeBytes(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
-}
-function b64uDecode(s: string): string {
-  return new TextDecoder().decode(b64uDecodeBytes(s));
-}
-function b64uDecodeBytes(s: string): Uint8Array {
-  const pad = "=".repeat((4 - (s.length % 4)) % 4);
-  const str = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
-  const out = new Uint8Array(str.length);
-  for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i);
-  return out;
-}
-
-// -------------------- utility --------------------
 
 function nowSec(): number { return Math.floor(Date.now() / 1000); }
 
@@ -283,8 +234,6 @@ h1{color:#1F6E45;font-size:28px;margin-bottom:12px;}p{color:#5A6470;font-size:17
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 }
-
-// -------------------- email templates --------------------
 
 function emailTemplateHtml(link: string, name: string, tool: string): string {
   const e = escapeHtml;

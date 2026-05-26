@@ -13,9 +13,10 @@ A single Cloudflare Worker (~350 lines of TypeScript) that provides:
 1. **`POST /auth/request`** — receives `{email, tool}`, looks up the email in the allowlist, mints a 15-minute magic-link JWT, emails it via Resend.
 2. **`GET /auth/verify?token=...`** — validates the magic-link JWT, mints a 24-hour session JWT, redirects to the app's URL with the session in the fragment.
 3. **`GET /auth/me`** — given a session JWT in `Authorization: Bearer`, returns the user payload. (Useful for tools to validate sessions.)
-4. **`GET /health`** — liveness probe.
+4. **`GET /.well-known/jwks.json`** — public signing keys (JWKS) for consumers.
+5. **`GET /health`** — liveness probe.
 
-The Worker is **stateless** — no database, no KV store needed at v1. JWTs are signed HS256 with a server-side secret. The allowlist lives in a secret env var; updates are a 30-second redeploy.
+The Worker is **stateless** — no database, no KV store needed at v1. JWTs are signed **EdDSA (Ed25519)** with a private key held only on this Worker (`SIGNING_PRIVATE_JWK`). Consumers verify via **`GET /.well-known/jwks.json`** — no shared secret. The allowlist lives in a secret env var; updates are a 30-second redeploy.
 
 ---
 
@@ -216,6 +217,10 @@ When deployed, day-to-day operation is:
 - **Remove a user:** same.
 - **View logs:** `wrangler tail` shows live Worker requests.
 - **Check health:** `curl https://awen-auth.<sub>.workers.dev/health`.
-- **Rotate secret:** new `AUTH_SECRET` via `wrangler secret put`; all sessions invalidated.
+- **Rotate signing key:** generate a new Ed25519 keypair (`node scripts/generate-signing-key.js`); publish **both** public keys in JWKS; switch `SIGNING_PRIVATE_JWK` to the new private JWK; after one session TTL, drop the old public key from JWKS. Consumers (darllen, Lleolydd) are **not** redeployed — they refetch JWKS on unknown `kid`.
 
 Total weekly operational load: ~zero, unless someone needs adding.
+
+### JWKS URL (production)
+
+`https://awen-auth.huw-a77.workers.dev/.well-known/jwks.json`

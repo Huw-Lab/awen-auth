@@ -16,12 +16,13 @@
 #   - town-dataset     Town Dataset curator workflow (broader than Lleolydd)
 #   - community-mapping   Gwynedd Community Mapping (if/when Path B activates)
 #   - translation-tool    Future Awen translation-provenance tool
+#   - darllen             Huw's private reading site (fundamental docs)
 
 users:
   - email: huw@awenweave.com
     name: Huw Thomas
     role: lead
-    tools: [cards, lleolydd, town-dataset, community-mapping, translation-tool]
+    tools: [cards, lleolydd, town-dataset, community-mapping, translation-tool, darllen]
 
   - email: catrin.stephens@googlemail.com
     name: Catrin Stephens

@@ -33,8 +33,22 @@ const allowlist = {
 };
 const appBaseUrls = { cards: "http://localhost:8000/welsh-tutor-cards.html" };
 
+async function devSigningJwk() {
+  const josePath = path.join(WORKER_DIR, "node_modules/jose/dist/node/esm/index.js");
+  const { generateKeyPair, exportJWK } = await import(
+    require("url").pathToFileURL(josePath).href
+  );
+  const { privateKey } = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+  const privateJwk = await exportJWK(privateKey);
+  privateJwk.kid = "dev-smoke-1";
+  privateJwk.alg = "EdDSA";
+  return JSON.stringify(privateJwk);
+}
+
+(async () => {
+const signingJwk = await devSigningJwk();
 const devVars = [
-  `AUTH_SECRET="local-dev-secret-${"x".repeat(32)}"`,
+  `SIGNING_PRIVATE_JWK='${signingJwk}'`,
   `RESEND_API_KEY="dev:console-only"`,
   `ALLOWLIST_JSON='${JSON.stringify(allowlist)}'`,
   `APP_BASE_URLS_JSON='${JSON.stringify(appBaseUrls)}'`,
@@ -128,10 +142,13 @@ function pass(name, cond, detail) {
   console.log("  magic link host:", new URL(magicUrl).host);
   console.log("  magic link path+query length:", new URL(magicUrl).pathname.length + new URL(magicUrl).search.length);
 
-  // T6: magic-link JWT decodes correctly
-  console.log("\nT6: decode magic-link JWT payload");
+  // T6: magic-link JWT decodes correctly (EdDSA)
+  console.log("\nT6: decode magic-link JWT header + payload");
   const linkToken = new URL(magicUrl).searchParams.get("token");
+  const header = JSON.parse(Buffer.from(linkToken.split(".")[0], "base64url").toString());
   const payload = JSON.parse(Buffer.from(linkToken.split(".")[1], "base64url").toString());
+  pass("alg=EdDSA", header.alg === "EdDSA");
+  pass("kid present", typeof header.kid === "string" && header.kid.length > 0);
   pass("typ=magic_link", payload.typ === "magic_link");
   pass("email matches", payload.email === TEST_EMAIL);
   pass("tool=cards", payload.tool === "cards");
@@ -199,10 +216,59 @@ function pass(name, cond, detail) {
   const t13b = await req("POST", "/auth/request", { email: TUTOR_EMAIL, tool: "lleolydd" });
   pass("tutor + lleolydd = 403", t13b.status === 403);
 
+  // T14: JWKS endpoint
+  console.log("\nT14: GET /.well-known/jwks.json");
+  const t14 = await req("GET", "/.well-known/jwks.json");
+  pass("status 200", t14.status === 200);
+  pass("keys array", Array.isArray(t14.body?.keys) && t14.body.keys.length >= 1);
+  pass("key alg EdDSA", t14.body?.keys?.[0]?.alg === "EdDSA");
+  pass("key has kid", !!t14.body?.keys?.[0]?.kid);
+
+  const t14h = await fetch(BASE + "/.well-known/jwks.json", { method: "HEAD" });
+  pass("HEAD jwks status 200", t14h.status === 200);
+
+  // T15: consumer-path verify (darllen / lleolydd simulation)
+  console.log("\nT15: verify session JWT via remote JWKS (consumer path)");
+  const josePath = path.join(WORKER_DIR, "node_modules/jose/dist/node/esm/index.js");
+  const { createLocalJWKSet, jwtVerify } = await import(
+    require("url").pathToFileURL(josePath).href
+  );
+  const jwksRes = await fetch(BASE + "/.well-known/jwks.json", {
+    headers: { "User-Agent": "Huw-Lab/darllen-worker" },
+  });
+  const jwksJson = await jwksRes.json();
+  const localJwks = createLocalJWKSet(jwksJson);
+  try {
+    const { payload: consumerPayload } = await jwtVerify(sessionJwt, localJwks, {
+      algorithms: ["EdDSA"],
+    });
+    pass("consumer JWKS verify ok", consumerPayload.typ === "session");
+    pass("consumer tool=cards", consumerPayload.tool === "cards");
+  } catch (e) {
+    pass("consumer JWKS verify ok", false, e.message);
+  }
+
+  // T16: PyJWT consumer path (Lleolydd simulation)
+  console.log("\nT16: PyJWT JWKS verify (spawn python)");
+  const { spawnSync } = require("child_process");
+  const py = spawnSync(
+    "python3",
+    [path.join(__dirname, "repro-jwks-verify.py"), sessionJwt],
+    {
+      env: {
+        ...process.env,
+        AUTH_JWKS_URL: BASE + "/.well-known/jwks.json",
+      },
+    },
+  );
+  const pyOut = (py.stdout?.toString() || "") + (py.stderr?.toString() || "");
+  pass("PyJWT consumer script exit 0", py.status === 0, pyOut.slice(0, 200));
+
   console.log("\n=== RESULTS ===");
   if (failures === 0) console.log("  ALL TESTS PASSED");
   else console.log(`  ${failures} TEST(S) FAILED`);
 
   wrangler.kill();
   setTimeout(() => process.exit(failures === 0 ? 0 : 1), 500);
+})();
 })();
